@@ -202,6 +202,13 @@ extension OmniPumpManager: ExclusiveDeviceControl {
         (podComms as? BlePodComms)?.releaseIdleLink()
     }
 
+    /// The pod's signal on the link that is up now, in dBm; nil without a link or before it was read. Trio's watch
+    /// keeps a weak link for its next command instead of dialing again (4 December, 22:27: a link at -98 dBm was
+    /// dropped for a fresh one, which then timed out).
+    public var linkSignal: Int? {
+        (podComms as? BlePodComms)?.linkSignal
+    }
+
     /// For a host whose partner (Trio's watch) hasn't met this pod yet: while `letGo`, the link isn't held open
     /// between commands, not even in the foreground, and an idle link drops at once. A connected pod doesn't
     /// advertise, so the partner's search can't find it. Off again: the hold as for this pod before.

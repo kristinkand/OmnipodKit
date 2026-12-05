@@ -160,6 +160,15 @@ class BlePodComms: PodComms {
         bluetoothManager.connectOnDemand(pm.peripheral)
     }
 
+    /// The pod's signal on the current link, in dBm, as last read; nil without a link or before the first read.
+    var linkSignal: Int? {
+        guard let bleIdentifier = podState?.bleIdentifier,
+              let manager = bluetoothManager.peripheralManager(forIdentifier: bleIdentifier),
+              manager.peripheral.state == .connected
+        else { return nil }
+        return manager.lastRSSI.value
+    }
+
     /// Drops the link now instead of after the idle delay; a queued or running session keeps it.
     func releaseIdleLink() {
         guard let bleIdentifier = podState?.bleIdentifier else { return }

@@ -175,6 +175,15 @@ class BlePodComms: PodComms {
         bluetoothManager.peripheralManager(forIdentifier: bleIdentifier)?.disconnectIfIdle()
     }
 
+    /// A connection queues a status read, which runs after the session that asked for the connection.
+    override func afterQueuedSessions(_ block: @escaping () -> Void) {
+        guard let manager else {
+            block()
+            return
+        }
+        manager.afterQueuedSessions(block)
+    }
+
     override func forgetPod() {
         bluetoothManager.setUuidPdmId(nil)
         if let manager = manager {

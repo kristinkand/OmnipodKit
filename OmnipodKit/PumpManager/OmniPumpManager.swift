@@ -1293,7 +1293,15 @@ extension OmniPumpManager {
                     completion(error)
                     return
                 }
-                self.forgetPod { DispatchQueue.main.async { completion(nil) } }
+                // The deactivation reports from inside its session, and the status read queued at its connection
+                // runs next. Forgetting the pod now cut that read off and held the main thread on the pod's state
+                // until the read gave up, while the read waited on the main thread to store doses: the watch froze
+                // for about 15 s (Jeremy Barnum's OmnipodKit 228b9c0). The queued sessions end first.
+                self.podComms.afterQueuedSessions {
+                    DispatchQueue.main.async {
+                        self.forgetPod { DispatchQueue.main.async { completion(nil) } }
+                    }
+                }
             }
         }
     }

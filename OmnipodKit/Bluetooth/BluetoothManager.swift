@@ -118,7 +118,30 @@ extension OmniConnectionDelegate {
 
 class BluetoothManager: NSObject {
 
-    weak var connectionDelegate: OmniConnectionDelegate?
+    weak var connectionDelegate: OmniConnectionDelegate? {
+        didSet {
+            // the device log learns of this central once it has somewhere to write
+            guard !centralReported, connectionDelegate != nil else { return }
+            centralReported = true
+            connectionDelegate?.omnipodLogDeviceEvent("[central #\(instanceID)] created, Bluetooth \(Self.stateName(manager?.state))")
+        }
+    }
+    private var centralReported = false
+
+    /// For the device log: which central and what Bluetooth told it. 13 December (watch, after a pod change): two
+    /// pod managers in a row never started their scan, the next one at once; the sysdiagnose had nothing of it.
+    static func stateName(_ state: CBManagerState?) -> String {
+        switch state {
+        case .poweredOn?: return "ready"
+        case .poweredOff?: return "off"
+        case .resetting?: return "resetting"
+        case .unauthorized?: return "not allowed"
+        case .unsupported?: return "unsupported"
+        case .unknown?: return "not ready yet"
+        case nil: return "no central"
+        @unknown default: return "state \(state!.rawValue)"
+        }
+    }
 
     /// This manager's connect and disconnect edges (`ConnectClock`).
     let connectClock = ConnectClock()
@@ -303,6 +326,9 @@ class BluetoothManager: NSObject {
         guard manager.state == .poweredOn else {
             // centralManagerDidUpdateState starts the scan at poweredOn.
             log.default("takeover armed for pod 0x%x; scan starts at poweredOn", podId)
+            connectionDelegate?.omnipodLogDeviceEvent(
+                "[central #\(instanceID)] the search waits for Bluetooth to be ready (\(Self.stateName(manager.state)))"
+            )
             return
         }
         if manager.isScanning {
@@ -870,6 +896,7 @@ class BluetoothManager: NSObject {
 
     deinit {
         log.default("BluetoothManager #%{public}@ DEINIT", instanceID)
+        connectionDelegate?.omnipodLogDeviceEvent("[central #\(instanceID)] ended")
     }
 
     /// Arm a scan-adopt for a pod a pending connect has not reached; either controller may call it.
@@ -1481,7 +1508,7 @@ class BluetoothManager: NSObject {
                 ? (uuidPdmId != nil ? "O5/pdm-derived" : "O5/profile-fallback")
                 : "profile(\(String(describing: podType)))"
             connectionDelegate?.omnipodLogDeviceEvent(
-                "[\(reason)] scan started (filter=\(serviceUUID.uuidString) via \(filterSource))")
+                "[\(reason)] scan started (filter=\(serviceUUID.uuidString) via \(filterSource)) #\(instanceID)")
             manager.scanForPeripherals(withServices: services, options: options)
             return
         }
@@ -1594,6 +1621,7 @@ extension BluetoothManager: CBCentralManagerDelegate {
         dispatchPrecondition(condition: .onQueue(managerQueue))
 
         log.default("[#%{public}@] %{public}@: %{public}@", instanceID, #function, String(describing: central.state.rawValue))
+        connectionDelegate?.omnipodLogDeviceEvent("[central #\(instanceID)] Bluetooth \(Self.stateName(central.state))")
 
         if case .poweredOn = central.state {
             // bluetooth may have reset; update peripheral references

@@ -48,7 +48,9 @@ extension OmniPumpManager {
 
         /// Create a timer to trigger a getPodStatus call after the specified time from now.
         podKeepAliveTimer?.invalidate()
-        podKeepAliveTimer = Timer(timeInterval: when, repeats: false) { _ in
+        // Weak: the timer is a process-wide global, and must not keep this manager alive.
+        podKeepAliveTimer = Timer(timeInterval: when, repeats: false) { [weak self] _ in
+            guard let self else { return }
             #if os(iOS)
             podKeepAliveAppInBackground = UIApplication.shared.applicationState == .background
             #endif
@@ -75,9 +77,11 @@ extension OmniPumpManager {
         }
     }
 
-    /// Timer keep alives run in the background only for modes that keep the pod connected there.
+    /// Timer keep alives run in the background only for modes that keep the pod connected there, and never for a pod
+    /// handed over by another controller: it isn't held connected between commands, and on the watch the app's
+    /// background state never reaches here, so the timer read the pod at every wake (2026-10-23 10:30:15).
     private var podKeepAliveTimerAllowed: Bool {
-        guard state.podKeepAlive.usesTimerBasedKeepAlives else { return false }
+        guard state.podKeepAlive.usesTimerBasedKeepAlives, !state.configuredByAnotherController else { return false }
         return !(podKeepAliveAppInBackground && !state.podKeepAlive.keepsPodConnectedInBackground)
     }
 
@@ -114,13 +118,14 @@ extension OmniPumpManager {
             print("@@@ enabling pod keep alive timer for mode \(podKeepAlive) at \(timeStr(now))")
 
             /// Set up the callback from PodCommSession.send() for each response received
-            gotPodResponseSetup(gotPodResponse)
+            // Weak: the callback is a process-wide global, and must not keep this manager alive.
+            gotPodResponseSetup { [weak self] in self?.gotPodResponse() }
  
             let lastResponseTime = state.podState?.podTimeUpdated ?? .distantPast
             let timeSinceLastResponse = now.timeIntervalSince(lastResponseTime)
             let minPodKeepAliveTimerInterval: TimeInterval = .seconds(30)
 
-            if timeSinceLastResponse > podKeepAliveRefreshInterval - minPodKeepAliveTimerInterval {
+            if timeSinceLastResponse < 0 || timeSinceLastResponse > podKeepAliveRefreshInterval - minPodKeepAliveTimerInterval {
                 if self.hasPairedNonFaultedPod {
                     print("@@@ doing getPodStatus with timeSinceLastResponse of \(timeSinceLastResponse.timeIntervalStr)")
                     getPodStatus(canOptimize: false) { _ in }

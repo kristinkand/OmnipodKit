@@ -93,6 +93,10 @@ public class OmniPumpManager: RileyLinkPumpManager {
         basalDeliveryState(for: state) == .pumpInoperable
     }
 
+    public var localizedInoperableDescription: String? {
+        state.podState?.localizedFaultDescription
+    }
+
     // This string should match the PumpManagerIdentifier string.
     public let pluginIdentifier: String = "Omni"
 
@@ -115,6 +119,9 @@ public class OmniPumpManager: RileyLinkPumpManager {
             podComms = erosPodComms
         case dashType, omnipod5Type:
             let blePodComms = BlePodComms.init(podState: state.podState, podType: podType, myId: state.controllerId, podId: state.podId)
+            // Before the first foreground event can pre-connect: a pod handed over by another
+            // controller is never held between commands, so that controller can take it back.
+            blePodComms.setHoldsConnectionBetweenCommands(!state.configuredByAnotherController)
             podComms = blePodComms
         default:
             podComms = PodComms(podState: state.podState, podType: podType)
@@ -126,6 +133,14 @@ public class OmniPumpManager: RileyLinkPumpManager {
         super.init(rileyLinkDeviceProvider: rileyLinkDeviceProvider)
 
         finishInit(podType: state.podType)
+
+        (podComms as? BlePodComms)?.refusesForeignSessionsSince = state.refusesForeignSessionsSince
+
+        // Honor a persisted release (ExclusiveDeviceControl): BlePodComms connects at construction,
+        // and a relaunch must not take the pod back from the controller holding it.
+        if state.podConnectionReleased {
+            (podComms as? BlePodComms)?.releaseConnection()
+        }
     }
 
     // Common initialization used after all mandatory fields are initialized
@@ -141,7 +156,7 @@ public class OmniPumpManager: RileyLinkPumpManager {
             }
             .store(in: &cancellables)
 
-#if os(iOS)
+#if os(iOS) // watchOS: no UIApplication lifecycle notifications or audio keepalive; the watch host owns process lifetime
         /// Register for app foreground / background notifications needed for at least Pod Keep Alive timer based options
         if !podType.isEros {
             let nc = NotificationCenter.default
@@ -181,7 +196,18 @@ public class OmniPumpManager: RileyLinkPumpManager {
         deviceProvider.delegate = self
     }
 
-    private var podComms: PodComms {
+    /// PluginConfigurationSharing: build from another controller's export (+DeviceHandoff).
+    public required convenience init?(adopting configuration: SharedPluginConfiguration, localState: [String: Any]?) {
+        guard let rawState = OmniPumpManager.adoptedRawState(from: configuration, localState: localState) else {
+            return nil
+        }
+        self.init(rawState: rawState)
+        // the adopted handle is on trial until this manager's link comes up
+        connectClock?.beginAttempt(adoptedHandle: state.podState?.bleIdentifier)
+    }
+
+    // Internal (was private) for +DeviceHandoff, which drives the BLE layer's release and take.
+    internal var podComms: PodComms {
         get {
             return lockedPodComms.value
         }
@@ -208,7 +234,8 @@ public class OmniPumpManager: RileyLinkPumpManager {
         return lockedState.value
     }
 
-    private func setState(_ changes: (_ state: inout OmniPumpManagerState) -> Void) -> Void {
+    // Internal (was private) for +DeviceHandoff, which keeps the hand-off flags.
+    internal func setState(_ changes: (_ state: inout OmniPumpManagerState) -> Void) -> Void {
         return setStateWithResult(changes)
     }
 
@@ -459,7 +486,7 @@ public class OmniPumpManager: RileyLinkPumpManager {
         }
     }
 
-#if os(iOS)
+#if os(iOS) // watchOS: SilentTune (audio keepalive; depends on PumpManagerUI) is excluded from the watchOS target
     private let silentTune = SilentTune()
 
     @objc func appMovedToBackground() {
@@ -768,6 +795,16 @@ extension OmniPumpManager {
         return .deactivating // Can't be reached and thus will never be returned
     }
 
+    /// Trio's watch mode: whether the pod is done and wants replacing: faulted (its alarm, empty, occluded, past
+    /// 80 h), out of insulin, or past its 72 h expiry. dnzxy's idea: the watch offers Deactivate only then.
+    public var podNeedsReplacing: Bool {
+        guard let podState = state.podState else { return false }
+        if podState.fault != nil { return true }
+        if let percent = state.reservoirLevel?.percentage, percent == 0 { return true }
+        if let expiresAt = podState.expiresAt, expiresAt <= Date() { return true }
+        return false
+    }
+
     var podCommState: PodCommState {
         return podCommState(for: state)
     }
@@ -1043,7 +1080,7 @@ extension OmniPumpManager {
         return false
     }
 
-#if os(iOS)
+#if os(iOS) // watchOS: ReservoirLevelHighlightState is declared in PumpManagerUI (excluded); only UI consumes this property
     var reservoirLevelHighlightState: ReservoirLevelHighlightState? {
         guard let reservoirLevel = reservoirLevel else {
             return nil
@@ -1242,6 +1279,43 @@ extension OmniPumpManager {
     }
 
     /// Reports the end of a pod's life as a pump event and an analytics event.
+    // MARK: - Ending the pod on a controller without the deactivate screen
+
+    /// Deactivates the pod and forgets it, as the deactivate screen does, for a controller without that screen:
+    /// an alarming pod on the untethered watch stops delivering and goes quiet. Called on the main thread.
+    public func deactivateAndForgetPod(completion: @escaping (Error?) -> Void) {
+        deactivatePod { error in
+            DispatchQueue.main.async {
+                if let error {
+                    completion(error)
+                    return
+                }
+                // The deactivation reports from inside its session, and the status read queued at its connection
+                // runs next. Forgetting the pod now cut that read off and held the main thread on the pod's state
+                // until the read gave up, while the read waited on the main thread to store doses: the watch froze
+                // for about 15 s (Jeremy Barnum's OmnipodKit 228b9c0). The queued sessions end first.
+                self.podComms.afterQueuedSessions {
+                    DispatchQueue.main.async {
+                        self.forgetPod { DispatchQueue.main.async { completion(nil) } }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Forgets a pod that doesn't answer, as the deactivate screen's discard does.
+    public func discardPod(completion: @escaping () -> Void) {
+        forgetPod(completion: completion)
+    }
+
+    /// Forgets a pod another controller ended. That controller booked its doses; this one's view of them is from
+    /// before it let go, so none of it is stored.
+    public func forgetPodEndedElsewhere() {
+        podComms.forgetPod()
+        resetPerPodPumpManagerState()
+        prepForNewPod()
+    }
+
     private func reportPodEnded(_ podState: PodState) {
         let lifetime: TimeInterval
         if let faultTime = podState.fault?.faultEventTimeSinceActivation {
@@ -1732,6 +1806,12 @@ extension OmniPumpManager {
 
     // Used to serialize a set of Pod Commands for a given session - vectors to correct version
     private func runSession(withName name: String, _ block: @escaping (_ result: PodComms.SessionRunResult) -> Void) {
+        // A controller that has released the pod takes no commands until it takes control again.
+        if state.podConnectionReleased {
+            log.default("'%{public}@' refused — control of the pod is released", name)
+            block(.failure(.podNotConnected))
+            return
+        }
         if let blePodComms = self.podComms as? BlePodComms {
             blePodComms.bleRunSession(withName: name, block)
         } else if let erosPodComms = self.podComms as? ErosPodComms {
@@ -2673,7 +2753,60 @@ extension OmniPumpManager: PumpManager {
         statusObservers.removeElement(observer)
     }
 
+    /// Trio's watch mode: a status read once the pod's data is older than `age`, below the 6 minutes
+    /// `ensureCurrentPumpData` waits for. A background wake that sends the pod nothing else reads it this way, so
+    /// the next wake never needs a read on top of a temp basal: on the watch, a wake's pod messages past its first
+    /// few seconds count toward a watchOS limit that cuts all the app's Bluetooth links near 200.
+    public func readStatusIfOlder(than age: TimeInterval, completion: @escaping (Date?) -> Void) {
+        guard state.hasActivePod, -(state.lastPumpDataReportDate ?? .distantPast).timeIntervalSinceNow > age else {
+            completion(lastSync)
+            return
+        }
+        log.default("Fetching status ahead of the next wake: pumpData older than %{public}@", age.timeIntervalStr)
+        getPodStatus(canOptimize: true) { _ in
+            completion(self.lastSync)
+        }
+    }
+
+    /// Trio's watch mode: the session counter the pod last accepted from this device, with the pod it belongs to,
+    /// for the partner device to accept (`acceptPartnerSessionCounter`). A watch meeting a new pod logs in once, and
+    /// the iPhone's next login found the pod's counter ahead of its own and took the watch for another controller:
+    /// its start failed (22 November).
+    public var sessionCounterForPartner: String? {
+        guard let pod = state.podState, let sqn = AcceptedEapSqn().value(for: pod) else { return nil }
+        return "\(AcceptedEapSqn.podKey(pod)):\(sqn)"
+    }
+
+    /// The partner device's counter for this pod (`sessionCounterForPartner`): a resync to it or below is taken as
+    /// the partner's own session, not another controller's, also one this device already met. Ignored for another
+    /// pod; not recorded when this device's own counter is already as far.
+    public func acceptPartnerSessionCounter(_ token: String) {
+        guard let pod = state.podState, let colon = token.lastIndex(of: ":"),
+              token[..<colon] == AcceptedEapSqn.podKey(pod), let sqn = Int(token[token.index(after: colon)...])
+        else { return }
+        (podComms as? BlePodComms)?.forgetResync(upTo: sqn)
+        let accepted = AcceptedEapSqn()
+        guard sqn > (accepted.value(for: pod) ?? -1) else { return }
+        accepted.record(sqn, for: pod)
+        log.default("The partner's session counter %{public}@ accepted for this pod", String(sqn))
+    }
+
     public func ensureCurrentPumpData(completion: ((Date?) -> Void)?) {
+        #if targetEnvironment(simulator)
+        // No radio in the simulator, so a status fetch would always fail: stamp a fresh measurement
+        // and report now, as refreshDeliveredUnits does.
+        if state.podState != nil {
+            setState { state in
+                var pod = state.podState
+                let delivered = pod?.lastInsulinMeasurements?.delivered ?? pod?.setupUnitsDelivered ?? Pod.primeUnits
+                pod?.lastInsulinMeasurements = PodInsulinMeasurements(
+                    insulinDelivered: delivered, reservoirLevel: nil, validTime: Date())
+                state.updatePodStateFromPodComms(pod)
+            }
+            completion?(Date())
+            return
+        }
+        #endif
         let shouldFetchStatus = setStateWithResult { (state) -> Bool? in
             guard state.hasActivePod else {
                 return nil // No active pod
@@ -2892,6 +3025,14 @@ extension OmniPumpManager: PumpManager {
             completion(.configuration(OmniPumpManagerError.invalidSetting))
             return
         }
+
+        #if targetEnvironment(simulator)
+        // No radio in the simulator; cancelling with no temp running changes nothing on the pod.
+        if duration < .ulpOfOne, podState.unfinalizedTempBasal == nil {
+            completion(nil)
+            return
+        }
+        #endif
 
         // Round to nearest supported rate
         let rate = roundToSupportedBasalRate(unitsPerHour: unitsPerHour)
@@ -3464,6 +3605,11 @@ extension OmniPumpManager: PodCommsDelegate {
 
     // Not used for Eros pods
     func podCommsDidEstablishSession(_ podComms: PodComms) {
+
+        // ExclusiveDeviceControl readiness, before the setup guard: a taken pod is already set up.
+        pumpDelegate.notify { (delegate) in
+            await delegate?.deviceManagerControlDidBecomeReady(self)
+        }
 
         guard podComms.podState?.isSetupComplete == true else {
             self.log.debug("### Skipping post-connect processing with incomplete setup")

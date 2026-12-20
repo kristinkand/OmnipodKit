@@ -11,7 +11,9 @@ import CoreBluetooth
 import Foundation
 import LoopKit
 import os.log
+#if canImport(UIKit)
 import UIKit  // only for UIDevice (see shouldUseEagerConnect); lifecycle goes through HostAppState
+#endif
 
 enum BluetoothManagerError: Error {
     case bluetoothNotAvailable(CBManagerState)
@@ -100,18 +102,49 @@ protocol OmniConnectionDelegate: AnyObject {
     /// connects on demand and reads the real pod status, which surfaces the alert to Loop via the
     /// normal getPodStatus -> alertsChanged -> issueAlert path. `slots` is the decoded firing AlertSet.
     func omnipodDidDetectAlert(slots: AlertSet)
+
+    /// A takeover scan adopted the pod as `uuidString`, this device's own peripheral UUID. The
+    /// delegate records it as the pod's bleIdentifier.
+    func omnipodDidAdoptLoanPod(uuidString: String)
 }
 
 extension OmniConnectionDelegate {
     func omnipodLogDeviceEvent(_ message: String) {}
     func omnipodHeartbeatDidFire() {}
     func omnipodDidDetectAlert(slots: AlertSet) {}
+    func omnipodDidAdoptLoanPod(uuidString: String) {}
 }
 
 
 class BluetoothManager: NSObject {
 
-    weak var connectionDelegate: OmniConnectionDelegate?
+    weak var connectionDelegate: OmniConnectionDelegate? {
+        didSet {
+            // the device log learns of this central once it has somewhere to write
+            guard !centralReported, connectionDelegate != nil else { return }
+            centralReported = true
+            connectionDelegate?.omnipodLogDeviceEvent("[central #\(instanceID)] created, Bluetooth \(Self.stateName(manager?.state))")
+        }
+    }
+    private var centralReported = false
+
+    /// For the device log: which central and what Bluetooth told it. 13 December (watch, after a pod change): two
+    /// pod managers in a row never started their scan, the next one at once; the sysdiagnose had nothing of it.
+    static func stateName(_ state: CBManagerState?) -> String {
+        switch state {
+        case .poweredOn?: return "ready"
+        case .poweredOff?: return "off"
+        case .resetting?: return "resetting"
+        case .unauthorized?: return "not allowed"
+        case .unsupported?: return "unsupported"
+        case .unknown?: return "not ready yet"
+        case nil: return "no central"
+        @unknown default: return "state \(state!.rawValue)"
+        }
+    }
+
+    /// This manager's connect and disconnect edges (`ConnectClock`).
+    let connectClock = ConnectClock()
 
     private let podType: PodType
 
@@ -160,8 +193,159 @@ class BluetoothManager: NSObject {
         }
     }
 
+    /// The address of a pod to find by scanning and adopt (CoreBluetooth handles are per device);
+    /// nil when no takeover scan is armed. Every change is logged with its reason.
+    private var loanTakeoverPodId: UInt32? = nil {
+        didSet {
+            guard oldValue != loanTakeoverPodId else { return }
+            let from = oldValue.map { String(format: "0x%x", $0) } ?? "nil"
+            let to = loanTakeoverPodId.map { String(format: "0x%x", $0) } ?? "nil"
+            connectionDelegate?.omnipodLogDeviceEvent("[loan-scan] marker \(from) -> \(to) (\(loanScanMarkerReason))")
+        }
+    }
+
+    /// Why the marker last moved. Set immediately before each write; the didSet reports it.
+    private var loanScanMarkerReason = "init"
+
+    /// The armed takeover scan is an escalation's, for a pod this device already holds a handle for;
+    /// only that one is ended with its take. A takeover's search, for a pod with no handle here, is
+    /// the only way to reach that pod and stays armed. managerQueue-isolated.
+    private var takeoverScanIsEscalation = false
+
+    /// A pod whose advertisement matched the loan marker and which we are now connecting to.
+    /// The marker stays armed until this peripheral actually connects — see the adopt block.
+    private var pendingAdoptedLoanPod: String?
+
+    /// The last connect failure, kept so a settle that never verifies can say WHY.
+    private var lastConnectFailure: (id: String, code: String, at: Date)?
+
+    /// One line of BLE state for hand-off diagnostics. A `CBErrorDomain#11` failure means the system
+    /// connection table is full, a host state (cleared by a Bluetooth toggle), not a pod fault.
+    var loanBleDiagnostics: String {
+        let radio: String
+        switch manager.state {
+        case .poweredOn:   radio = "on"
+        case .poweredOff:  radio = "OFF"
+        case .resetting:   radio = "resetting"
+        case .unauthorized: radio = "unauthorized"
+        case .unsupported: radio = "unsupported"
+        case .unknown:     radio = "unknown"
+        @unknown default:  radio = "unknown(\(manager.state.rawValue))"
+        }
+        let failure = lastConnectFailure.map {
+            String(format: "lastFail=%@ @%.0fs ago", $0.code, Date().timeIntervalSince($0.at))
+        } ?? "lastFail=none"
+        return "radio=\(radio) scanning=\(manager.isScanning) devices=\(devices.count) "
+            + "autoConnect=\(autoConnectIDs.count) marker=\(loanTakeoverPodId.map { String(format: "0x%x", $0) } ?? "nil") "
+            + "pendingAdopt=\(pendingAdoptedLoanPod ?? "none") \(failure)"
+    }
+
     /// The uuidPdmId is set after pairing...
     private var uuidPdmId: UInt32? = nil
+
+    /// Drop the pod link so another controller can take it. Clears the command-connect marker first,
+    /// as the idle disconnect does, so the foreground keep-alive does not reconnect.
+    /// An exchange under way on a live link finishes first, bounded by `loanReleaseWaitLimit`: released
+    /// in the middle of an exchange, the pod was left answering nobody and accepted no session until it
+    /// was restarted, and whether it took the command was unknown. A command still waiting for its
+    /// connection has no exchange to protect: the release is at once, cancels that connection and ends
+    /// its wait. No new command dials meanwhile, and nothing more is sent (`isReleasedForLoan`).
+    /// (After Jeremy Barnum's jeremybarnum/OmnipodKit b117532, sportmode/next-dev.)
+    func releaseConnectionForLoan(uuidString: String) {
+        managerQueue.async {
+            self.commandConnectInFlight = false
+            self.loanReleased = true
+            let linkUp = self.devices.first(where: { $0.manager.peripheral.identifier.uuidString == uuidString })?
+                .manager.peripheral.state == .connected
+            guard self.hasActiveCommandSession, linkUp else {
+                self.dropPodForLoan(uuidString: uuidString)
+                return
+            }
+            self.pendingLoanRelease = uuidString
+            self.log.default("[release] a command is under way — releasing the pod when it finishes")
+            self.connectionDelegate?.omnipodLogDeviceEvent("[release] a command is under way — releasing the pod when it finishes")
+            self.managerQueue.asyncAfter(deadline: .now() + BluetoothManager.loanReleaseWaitLimit) { [weak self] in
+                self?.finishPendingLoanRelease(why: "wait limit reached")
+            }
+        }
+    }
+
+    /// Longest a release waits for a command under way; a command's own timeouts end it sooner.
+    static let loanReleaseWaitLimit: TimeInterval = 20
+
+    /// The pod a release is waiting to let go of. managerQueue-isolated.
+    private var pendingLoanRelease: String?
+
+    private func finishPendingLoanRelease(why: String) {
+        dispatchPrecondition(condition: .onQueue(managerQueue))
+        guard let uuidString = pendingLoanRelease else { return }
+        pendingLoanRelease = nil
+        connectionDelegate?.omnipodLogDeviceEvent("[release] releasing the pod — \(why)")
+        dropPodForLoan(uuidString: uuidString)
+    }
+
+    /// Drops the pod's link and handle for a loan. The handle is retired first
+    /// (`PeripheralManager.retireForLoan`): it shares its CBPeripheral with the one a later take makes,
+    /// so nothing queued or waiting on it may act on the radio after the take.
+    private func dropPodForLoan(uuidString: String) {
+        dispatchPrecondition(condition: .onQueue(managerQueue))
+        devices.first(where: { $0.manager.peripheral.identifier.uuidString == uuidString })?.manager.retireForLoan()
+        disconnectFromDevice(uuidString: uuidString)
+    }
+
+    /// True from a release until the pod is taken back (`connectToDevice`, or a takeover scan, which
+    /// adopts without it): no command dials the pod meanwhile, including a session queued before the
+    /// release (an unacknowledged command's status read dialed a lent pod during the other controller's
+    /// takeover). Written on managerQueue.
+    private var loanReleased: Bool {
+        get { lockedLoanReleased.value }
+        set { lockedLoanReleased.value = newValue }
+    }
+
+    /// Lock-guarded: the transport reads it on PeripheralManager's queues, not managerQueue.
+    private let lockedLoanReleased = Locked<Bool>(false)
+
+    /// Whether the pod is released to another controller: the transport sends it nothing meanwhile.
+    var isReleasedForLoan: Bool {
+        return loanReleased
+    }
+
+    /// Scan for the pod with this address and adopt the peripheral this device discovers.
+    func beginLoanTakeover(podId: UInt32) {
+        // lifted at once as well: a session queued right after reads it from its own queue (PeripheralManager)
+        loanReleased = false
+        managerQueue.async {
+            self.loanReleased = false
+            // a release still waiting for a command is void once the pod is taken back
+            self.pendingLoanRelease = nil
+            self.log.default("begin takeover scan for pod 0x%x", podId)
+            self.takeoverScanIsEscalation = false
+            self.armTakeoverScan(podId: podId, reason: "beginLoanTakeover")
+        }
+    }
+
+    /// The one way into a takeover scan, for a takeover and an escalation alike. The running idle scan
+    /// filters on the fault UUID, which a healthy pod never advertises, and scanForPeripherals does not
+    /// merge filters: stop it and re-arm. An escalation that left the idle scan running would have every
+    /// connect wait on a scan that cannot see the pod.
+    private func armTakeoverScan(podId: UInt32, reason: String) {
+        dispatchPrecondition(condition: .onQueue(managerQueue))
+        loanScanMarkerReason = reason
+        loanTakeoverPodId = podId
+        guard manager.state == .poweredOn else {
+            // centralManagerDidUpdateState starts the scan at poweredOn.
+            log.default("takeover armed for pod 0x%x; scan starts at poweredOn", podId)
+            connectionDelegate?.omnipodLogDeviceEvent(
+                "[central #\(instanceID)] the search waits for Bluetooth to be ready (\(Self.stateName(manager.state)))"
+            )
+            return
+        }
+        if manager.isScanning {
+            log.default("stopping the running scan to re-arm with the takeover filter")
+            manager.stopScan()
+        }
+        startScanning()
+    }
 
     /// The O5 changes its service advertisement uuid from using FFFFFFFE the pdmId after pairing.
     /// This func is called to set this value to be used in uuid after pairing and with a nil (or 0) to reset.
@@ -464,7 +648,10 @@ class BluetoothManager: NSObject {
         let remaining = lockedActiveCommandSessions.mutate { $0 = max(0, $0 - 1) }
         if remaining == 0 {
             managerQueue.async { [weak self] in
-                self?.handleCommandSessionsEnded()
+                guard let self else { return }
+                self.handleCommandSessionsEnded()
+                // a pod release that waited for the command goes ahead now (Jeremy Barnum, 30 October)
+                if !self.hasActiveCommandSession { self.finishPendingLoanRelease(why: "the command finished") }
             }
         }
     }
@@ -499,9 +686,14 @@ class BluetoothManager: NSObject {
     /// InPlay pods on iPhone 16/17e: holding their link open in the background led to 0xCB (203) pod faults.
     /// Read from managerQueue and cross-queue by PeripheralManager (benign bool race).
     var shouldHoldConnection: Bool {
+        guard holdsConnectionBetweenCommands else { return false }
         if isAppForeground { return true }
         return podKeepAliveKeepsConnectedInBackground
     }
+
+    /// False for a pod this controller was handed by another: the link is never held open between
+    /// commands, foreground or Pod Keep Alive, so the controller that handed it over can take it back.
+    var holdsConnectionBetweenCommands = true
 
     /// True once this PROCESS has ever been foregrounded. A [delayedConnect] with everFg=false means
     /// iOS ran this process entirely in the background — proof of a background wake/relaunch the user
@@ -662,6 +854,7 @@ class BluetoothManager: NSObject {
 
         log.default("BluetoothManager #%{public}@ INIT (podType=%{public}@)", instanceID, String(describing: podType))
 
+        log.default("central: creating (podType %{public}@)", String(describing: podType))
         managerQueue.sync {
             self.manager = CBCentralManager(delegate: self, queue: managerQueue, options: [CBCentralManagerOptionRestoreIdentifierKey: "com.OmnipodKit"])
         }
@@ -680,6 +873,7 @@ class BluetoothManager: NSObject {
                 self.enterForeground()
             }
         }
+        log.default("central: created")
         center.addObserver(forName: HostAppState.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             let pid = ProcessInfo.processInfo.processIdentifier
             self?.managerQueue.async {
@@ -711,6 +905,50 @@ class BluetoothManager: NSObject {
 
     deinit {
         log.default("BluetoothManager #%{public}@ DEINIT", instanceID)
+        connectionDelegate?.omnipodLogDeviceEvent("[central #\(instanceID)] ended")
+    }
+
+    /// Arm a scan-adopt for a pod a pending connect has not reached; either controller may call it.
+    /// The central is kept, not rebuilt: it owns the restore identifier a background relaunch needs.
+    func escalateLoanReclaim(podId: UInt32) {
+        // lifted at once as well: a session queued right after reads it from its own queue (PeripheralManager)
+        loanReleased = false
+        managerQueue.async {
+            self.log.default("take escalation — arming scan-adopt for pod 0x%x (central preserved)", podId)
+            self.loanReleased = false
+            self.pendingLoanRelease = nil
+            self.takeoverScanIsEscalation = true
+            self.armTakeoverScan(podId: podId, reason: "escalate")
+        }
+    }
+
+    /// The take an escalation served is over, reached or given up: disarm its scan-adopt so connects go
+    /// by this device's handle again, and put the idle scan back. Armed past its take, every connect
+    /// would wait on the scan. A connect the adopt already started is left to finish.
+    func endLoanReclaimEscalation() {
+        managerQueue.async {
+            guard self.loanTakeoverPodId != nil, self.takeoverScanIsEscalation else { return }
+            self.takeoverScanIsEscalation = false
+            self.loanScanMarkerReason = "escalation ended"
+            self.loanTakeoverPodId = nil
+            guard self.manager.state == .poweredOn, !self.discoveryModeEnabled else { return }
+            if self.manager.isScanning { self.manager.stopScan() }
+            self.resumeScanIfNeeded()
+        }
+    }
+
+    /// Disarm a takeover scan that never found the pod, so it does not outlive a release.
+    /// No-op when nothing is armed (an adopt already cleared it).
+    func cancelLoanScan() {
+        managerQueue.async {
+            guard self.loanTakeoverPodId != nil else { return }
+            self.log.default("cancelling unfinished takeover scan")
+            self.loanScanMarkerReason = "cancelLoanScan"
+            self.loanTakeoverPodId = nil
+            if self.manager.state == .poweredOn, self.manager.isScanning, !self.discoveryModeEnabled {
+                self.manager.stopScan()
+            }
+        }
     }
 
     @discardableResult
@@ -765,7 +1003,12 @@ class BluetoothManager: NSObject {
     }
     
     func connectToDevice(uuidString: String) {
+        // lifted at once as well: a session queued right after reads it from its own queue (PeripheralManager)
+        loanReleased = false
         managerQueue.async {
+            self.loanReleased = false
+            // Taken back before a waiting release landed: the release is void.
+            self.pendingLoanRelease = nil
             self.autoConnectIDs.insert(uuidString)
             // If powered on and peripheral not yet in devices, retrieve it now.
             // This handles the user-terminated app restart where willRestoreState wasn't called.
@@ -835,9 +1078,20 @@ class BluetoothManager: NSObject {
                     autoReconnect(peripheral)
                 }
             } else {
-                if peripheral.state == .connected || peripheral.state == .connecting {
+                switch peripheral.state {
+                case .connected:
                     log.info("updateConnections: Disconnecting from peripheral: %{public}@", peripheral)
                     cancel(peripheral, reason: "not an auto-connect pod")
+                case .connecting, .disconnecting:
+                    // Cancel a pending connect; leave a disconnecting one.
+                    if peripheral.state == .connecting {
+                        log.info("updateConnections: Disconnecting from peripheral: %{public}@", peripheral)
+                        cancel(peripheral, reason: "not an auto-connect pod")
+                    }
+                case .disconnected:
+                    break
+                @unknown default:
+                    break
                 }
             }
         }
@@ -1047,15 +1301,22 @@ class BluetoothManager: NSObject {
     /// preempts the heartbeat probe: cancel any in-flight StartDelay probe first so its pending connect
     /// can't complete and get mis-attributed as this command connect, then mark the command in flight
     /// (so the probe won't re-arm or claim the didConnect) and connect.
-    func connectOnDemand(_ peripheral: CBPeripheral) {
+    func connectOnDemand(_ peripheral: CBPeripheral, skipDiscovery: Bool = false) {
         managerQueue.async { [weak self] in
-            self?.beginCommandConnect(peripheral)
+            self?.beginCommandConnect(peripheral, skipDiscovery: skipDiscovery)
         }
     }
 
     /// Start a command (or keep-alive) connect. Must run on managerQueue.
-    private func beginCommandConnect(_ peripheral: CBPeripheral) {
+    /// `skipDiscovery` goes straight to the cold connect, for a pod known to be advertising now.
+    private func beginCommandConnect(_ peripheral: CBPeripheral, skipDiscovery: Bool = false) {
         dispatchPrecondition(condition: .onQueue(managerQueue))
+        if loanReleased {
+            log.default("[connectOnDemand] pod released to another controller — not dialing")
+            connectionDelegate?.omnipodLogDeviceEvent("[connectOnDemand] pod released to another controller — not dialing")
+            return
+        }
+        let probeCancelled = delayedProbeInFlight
         if delayedProbeInFlight {
             log.default("[connectOnDemand] command preempts heartbeat probe — cancelling probe")
             connectionDelegate?.omnipodLogDeviceEvent("[connectOnDemand] command preempts heartbeat probe — cancelling probe")
@@ -1084,16 +1345,27 @@ class BluetoothManager: NSObject {
             eagerConnect(peripheral, deadline: Date().addingTimeInterval(BluetoothManager.eagerConnectBudgetSeconds))
             return
         }
-        connectForCommand(peripheral)
+        connectForCommand(peripheral, afterCancel: probeCancelled)
     }
 
     /// A known pod is connected with a plain connect(); iOS completes it on the pod's next advertisement.
-    private func connectForCommand(_ peripheral: CBPeripheral) {
+    /// `afterCancel`: the probe's pending connect was cancelled just before. The cancel is asynchronous, so the
+    /// peripheral can still read `.connecting`; the connect is asked for all the same, or the command would wait out
+    /// its whole connect timeout on a connect that no longer exists.
+    private func connectForCommand(_ peripheral: CBPeripheral, afterCancel: Bool = false) {
         dispatchPrecondition(condition: .onQueue(managerQueue))
+        let target = manager.retrievePeripherals(withIdentifiers: [peripheral.identifier]).first ?? peripheral
+        // One pending connect per pod. A second caller (a hand-over's dial, then its first command)
+        // waits on the connect already asked for: didConnect satisfies every waiting session. Asking
+        // again made the system refuse one of the two with "maximum number of connections".
+        if !afterCancel, target.state == .connecting || peripheral.state == .connecting {
+            log.default("[connectOnDemand] connect already pending for %{public}@", peripheral.identifier.uuidString)
+            connectionDelegate?.omnipodLogDeviceEvent("[connectOnDemand] connect already pending")
+            return
+        }
         log.default("[connectOnDemand] connect %{public}@", peripheral.identifier.uuidString)
         connectionDelegate?.omnipodLogDeviceEvent("[connectOnDemand] connect")
         connectRequestedAt[peripheral.identifier.uuidString] = Date()
-        let target = manager.retrievePeripherals(withIdentifiers: [peripheral.identifier]).first ?? peripheral
         if let device = devices.first(where: { $0.manager.peripheral.identifier == peripheral.identifier }) {
             device.manager.peripheral = target
         }
@@ -1113,7 +1385,7 @@ class BluetoothManager: NSObject {
     private func enterForeground() {
         dispatchPrecondition(condition: .onQueue(managerQueue))
         isAppForeground = true
-        guard let peripheral = keepAlivePeripheral else { return }
+        guard holdsConnectionBetweenCommands, let peripheral = keepAlivePeripheral else { return }
         switch peripheral.state {
         case .connected, .disconnecting:
             return
@@ -1193,11 +1465,21 @@ class BluetoothManager: NSObject {
     /// Cancel/disconnect the peripheral on the central's queue. This is the idle-disconnect / teardown
     /// path, so we're going idle: clear commandConnectInFlight so the resulting didDisconnect re-arms
     /// the heartbeat probe.
-    func disconnectOnDemand(_ peripheral: CBPeripheral, reason: String) {
+    /// `reason` names why we are hanging up; it shows in the device log at the disconnect. `detail`, with
+    /// `afterCommandError`, says what the command that failed ran into.
+    func disconnectOnDemand(_ peripheral: CBPeripheral, reason: String, detail: String? = nil, afterCommandError: Bool = false) {
         managerQueue.async { [weak self] in
             guard let self = self else { return }
+            // While a takeover scan is armed, a command error must not cancel the pending connect:
+            // the error belongs to the command, and the connect is the recovery about to land.
+            if afterCommandError, self.loanTakeoverPodId != nil {
+                self.connectionDelegate?.omnipodLogDeviceEvent(
+                    "[connectOnDemand] connect-command error (\(detail ?? "unknown")) during an armed takeover — any pending connect is left in place")
+                return
+            }
             self.commandConnectInFlight = false
             self.log.default("[connectOnDemand] cancelling %{public}@ (%{public}@)", peripheral.identifier.uuidString, reason)
+            if let detail { self.connectionDelegate?.omnipodLogDeviceEvent("[connectOnDemand] teardown (\(reason)): \(detail)") }
             self.cancel(peripheral, reason: reason)
         }
     }
@@ -1217,10 +1499,12 @@ class BluetoothManager: NSObject {
         let serviceUUID: CBUUID = podScanServiceUUID
         let services: [CBUUID]?
         let options: [String: Any]
-        if discoveryModeEnabled {
-            // Pairing: scan for the pod's main advertisement service so a new/unpaired pod is found.
+        if discoveryModeEnabled || loanTakeoverPodId != nil {
+            // Pairing or takeover: scan for the pod's main advertisement service, so a pod this
+            // device holds no peripheral for is found.
             // MUST take precedence over the low-power alarm scan (which filters on C005/C00A and would
             // never see a pairing pod) and over scanningEnabled (pairing has to scan regardless).
+            let reason = discoveryModeEnabled ? "discovery/pairing" : "loan-takeover"
             // An unpaired O5 can advertise …FE00 to …FE03.
             if listensForAllUnpairedO5Suffixes {
                 services = o5UnpairedAdvertisementUUIDs
@@ -1229,8 +1513,13 @@ class BluetoothManager: NSObject {
             }
             options = [CBCentralManagerScanOptionAllowDuplicatesKey: true]
             let filter = services?.map { $0.uuidString }.joined(separator: ",") ?? "-"
-            log.default("Start scanning (discovery/pairing filter=%{public}@)", filter)
-            connectionDelegate?.omnipodLogDeviceEvent("[pairing] scan started (filter=\(filter))")
+            log.default("Start scanning (%{public}@ filter=%{public}@)", reason, filter)
+            // Log which branch of `podScanServiceUUID` built the filter: a wrong one matches nothing, silently.
+            let filterSource = podType.isO5
+                ? (uuidPdmId != nil ? "O5/pdm-derived" : "O5/profile-fallback")
+                : "profile(\(String(describing: podType)))"
+            connectionDelegate?.omnipodLogDeviceEvent(
+                "[\(reason)] scan started (filter=\(filter) via \(filterSource)) #\(instanceID)")
             manager.scanForPeripherals(withServices: services, options: options)
             return
         }
@@ -1343,6 +1632,7 @@ extension BluetoothManager: CBCentralManagerDelegate {
         dispatchPrecondition(condition: .onQueue(managerQueue))
 
         log.default("[#%{public}@] %{public}@: %{public}@", instanceID, #function, String(describing: central.state.rawValue))
+        connectionDelegate?.omnipodLogDeviceEvent("[central #\(instanceID)] Bluetooth \(Self.stateName(central.state))")
 
         if case .poweredOn = central.state {
             // bluetooth may have reset; update peripheral references
@@ -1373,9 +1663,11 @@ extension BluetoothManager: CBCentralManagerDelegate {
                 // Monitor mode: keep scanning continuously so we observe pod advertisements,
                 // regardless of whether all autoConnect devices are known/connected.
                 if !manager.isScanning { startScanning() }
-            } else if (discoveryModeEnabled || !hasDiscoveredAllAutoConnectDevices) && !manager.isScanning {
+            // An armed takeover scans: its autoConnectIDs are empty, so hasDiscoveredAllAutoConnectDevices
+            // is vacuously true and would not.
+            } else if (discoveryModeEnabled || loanTakeoverPodId != nil || !hasDiscoveredAllAutoConnectDevices) && !manager.isScanning {
                 startScanning()
-            } else if !discoveryModeEnabled && manager.isScanning {
+            } else if !discoveryModeEnabled && loanTakeoverPodId == nil && manager.isScanning {
                 stopScanning()
             }
         }
@@ -1582,38 +1874,68 @@ extension BluetoothManager: CBCentralManagerDelegate {
 
             addPeripheral(peripheral, podAdvertisement: podAdvertisement)
 
-            if discoveryModeEnabled {
-                connectionDelegate?.omnipodLogDeviceEvent("[pairing] heard pod \(peripheral.identifier.uuidString) pairable=\(podAdvertisement.pairable) state=\(peripheral.state.rawValue)")
-            }
-            if discoveryModeEnabled && podAdvertisement.pairable {
-                // Stop the scan so it doesn't starve the connect, then connect if disconnected.
-                // Anything already .connecting is ours: discoverPods cancels stale connects first.
-                if manager.isScanning { manager.stopScan() }
-                if peripheral.state == .disconnected {
-                    log.default("Connecting to pairable device %{public}@ in discovery mode", peripheral)
-                    connectionDelegate?.omnipodLogDeviceEvent("[pairing] connecting to pairable pod \(peripheral.identifier.uuidString)")
-                    timedConnect(peripheral)
-                }
-            } else if autoConnectIDs.contains(peripheral.identifier.uuidString) && peripheral.state == .disconnected {
-                log.debug("Reconnecting to autoconnect device")
-                autoReconnect(peripheral)
-            } else if discoveryModeEnabled {
-                log.info("Ignoring paired peripheral: %{public}@", peripheral)
+            // Adopt a pod paired elsewhere by its advertised address, the one identifier both devices
+            // share. O5 adverts carry the controller id instead, so match on that.
+            let advertMatchesLoanPod = podAdvertisement.podId == loanTakeoverPodId
+                || (podType.isO5 && podAdvertisement.pdmId != nil && podAdvertisement.pdmId == uuidPdmId)
+            if let takeoverId = loanTakeoverPodId, advertMatchesLoanPod, peripheral.state == .disconnected {
+                let adopted = peripheral.identifier.uuidString
+                log.default("adopting pod 0x%x as %{public}@", takeoverId, adopted)
+                // The marker stays armed until didConnect: a refused connect (e.g. Code=11) must
+                // leave the scan running for the next advertisement.
+                pendingAdoptedLoanPod = adopted
+                autoConnectIDs.insert(adopted)
+                connectionDelegate?.omnipodDidAdoptLoanPod(uuidString: adopted)
+                timedConnect(peripheral)  // takeover — an explicit connect, not auto-reconnect
             } else {
-                log.info("Ignoring peripheral, not pairing and not ours: %{public}@", peripheral)
+                if discoveryModeEnabled {
+                    connectionDelegate?.omnipodLogDeviceEvent("[pairing] heard pod \(peripheral.identifier.uuidString) pairable=\(podAdvertisement.pairable) state=\(peripheral.state.rawValue)")
+                }
+                if discoveryModeEnabled && podAdvertisement.pairable {
+                    // Stop the scan so it doesn't starve the connect, then connect if disconnected.
+                    // Anything already .connecting is ours: discoverPods cancels stale connects first.
+                    if manager.isScanning { manager.stopScan() }
+                    if peripheral.state == .disconnected {
+                        log.default("Connecting to pairable device %{public}@ in discovery mode", peripheral)
+                        connectionDelegate?.omnipodLogDeviceEvent("[pairing] connecting to pairable pod \(peripheral.identifier.uuidString)")
+                        timedConnect(peripheral)
+                    }
+                } else if autoConnectIDs.contains(peripheral.identifier.uuidString) && peripheral.state == .disconnected {
+                    log.debug("Reconnecting to autoconnect device")
+                    autoReconnect(peripheral)
+                } else if discoveryModeEnabled {
+                    log.info("Ignoring paired peripheral: %{public}@", peripheral)
+                } else {
+                    log.info("Ignoring peripheral, not pairing and not ours: %{public}@", peripheral)
+                }
             }
         } else {
             log.info("Ignoring peripheral with unexpected advertisement data: %{public}@", advertisementData)
         }
         
-        if !BluetoothManager.advertisementMonitorEnabled && !discoveryModeEnabled && central.isScanning && hasDiscoveredAllAutoConnectDevices {
+        // Never stop an armed takeover scan: with empty autoConnectIDs the first discovery of any
+        // peripheral would otherwise end it.
+        if !BluetoothManager.advertisementMonitorEnabled && !discoveryModeEnabled && loanTakeoverPodId == nil && central.isScanning && hasDiscoveredAllAutoConnectDevices {
             log.debug("All peripherals discovered")
             stopScanning()
         }
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        // Feeds ConnectClock, with noteDisconnect and noteFailToConnect.
+        connectClock.noteConnect(appState: isAppForeground ? "fg" : "bg")
         dispatchPrecondition(condition: .onQueue(managerQueue))
+
+        // The adoption is only real once the link is up. Until this point the marker stayed
+        // armed so the scan could keep hunting through a refused connect.
+        if pendingAdoptedLoanPod == peripheral.identifier.uuidString {
+            pendingAdoptedLoanPod = nil
+            if loanTakeoverPodId != nil {
+                loanScanMarkerReason = "adopted+connected"
+                loanTakeoverPodId = nil
+            }
+            connectionDelegate?.omnipodDidAdoptLoanPod(uuidString: peripheral.identifier.uuidString)
+        }
 
         // A completed connect satisfies the eager watchdog — invalidate any pending cancel/retry tick.
         disarmConnectWatchdog(peripheral)
@@ -1713,6 +2035,7 @@ extension BluetoothManager: CBCentralManagerDelegate {
     }
 
     private func handleDisconnect(_ central: CBCentralManager, peripheral: CBPeripheral, error: Error?, isReconnecting: Bool) {
+        connectClock.noteDisconnect(error: error, appState: isAppForeground ? "fg" : "bg")
         dispatchPrecondition(condition: .onQueue(managerQueue))
 
         log.default("[#%{public}@] DISCONNECTED: %{public}@ error=%{public}@ willReconnect=%{public}@ systemReconnecting=%{public}@", instanceID, peripheral,
@@ -1728,7 +2051,10 @@ extension BluetoothManager: CBCentralManagerDelegate {
 
         // Proxy disconnection events to peripheral manager
         for device in devices where device.manager.peripheral.identifier == peripheral.identifier {
-            device.manager.logDeviceEvent("[disconnect] \(cause), \(device.manager.linkContext)")
+            // whether the app was in front and the pod's signal: a link the pod dropped within a second of each connect
+            // in the background, and not with Trio open, was seen on a watch (13 and 15 November)
+            let signal = device.manager.lastRSSI.value.map { "\($0) dBm" } ?? "not read"
+            device.manager.logDeviceEvent("[disconnect] \(cause), \(device.manager.linkContext), app \(isAppForeground ? "in front" : "in background"), signal \(signal)")
             device.manager.centralManager(central, didDisconnect: peripheral, error: error)
         }
 
@@ -1821,8 +2147,20 @@ extension BluetoothManager: CBCentralManagerDelegate {
 
         log.error("[#%{public}@] FAILED TO CONNECT: %{public}@ error=%{public}@", instanceID, peripheral, String(describing: error))
 
+        connectClock.noteFailToConnect(error: error, appState: isAppForeground ? "fg" : "bg")
+        lastConnectFailure = (id: peripheral.identifier.uuidString,
+                              code: (error as NSError?).map { "\($0.domain)#\($0.code)" } ?? "no-error",
+                              at: Date())
+
         connectionDelegate?.omnipodPeripheralDidFailToConnect(peripheral: peripheral, error: error)
 
+        // A refused adoption keeps the marker, so the scan stays armed for the next advertisement.
+        if pendingAdoptedLoanPod == peripheral.identifier.uuidString {
+            pendingAdoptedLoanPod = nil
+            let code = (error as NSError?).map { "\($0.domain)#\($0.code)" } ?? "no-error"
+            connectionDelegate?.omnipodLogDeviceEvent(
+                "[loan-scan] adoption connect FAILED (\(code)) — marker HELD, scan stays armed for the next advert")
+        }
         // Under active watchdog: defer reconnection to it (don't start the idle scan / probe here, which
         // would starve the watchdog's next connect attempt).
         if isConnectWatchdogActive(peripheral) {

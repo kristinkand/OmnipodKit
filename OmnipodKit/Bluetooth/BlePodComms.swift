@@ -33,7 +33,8 @@ class BlePodComms: PodComms {
 
     private var needsSessionEstablishment: Bool = false
 
-    private var bluetoothManager: BluetoothManager!
+    /// Internal, not private: OmniPumpManager+DeviceHandoff reads `loanBleDiagnostics` off it.
+    private(set) var bluetoothManager: BluetoothManager!
 
     /// Whether a host has asked the pump to provide the BLE heartbeat (see
     /// OmniPumpManager.bleHeartbeatUnsupportedForThisPod).
@@ -41,6 +42,11 @@ class BlePodComms: PodComms {
 
     override init(podState: PodState?, podType: PodType, myId: UInt32 = 0, podId: UInt32 = 0) {
         super.init(podState: podState, podType: podType, myId: myId, podId: podId)
+        // A pod handed over by another controller carries no session keys (PodState.sharedFacts;
+        // stored, they read back empty, not nil): nothing runs on it until a handshake makes them.
+        if hasLTK, podState?.bleMessageTransportState.ck?.isEmpty ?? true {
+            needsSessionEstablishment = true
+        }
         bluetoothManager = BluetoothManager(podType: podType)
         bluetoothManager.connectionDelegate = self
         if podState != nil && myId != 0 {
@@ -51,6 +57,131 @@ class BlePodComms: PodComms {
         if let podState = podState, let bleIdentifier = podState.bleIdentifier {
             bluetoothManager.connectToDevice(uuidString: bleIdentifier)
         }
+    }
+
+    /// Find the pod by its advertised address and adopt the peripheral this device sees. For a
+    /// pod this device holds no handle for: CoreBluetooth handles are per device.
+    func beginTakeoverSearch(podId: UInt32) {
+        bluetoothManager.beginLoanTakeover(podId: podId)
+    }
+
+    /// The most recent EAP SQN resync: the pod's session counter found ahead of ours, so another
+    /// controller established sessions since our last contact. nil until the first this process.
+    private(set) var lastSqnResync: (at: Date, ours: Int, pods: Int)?
+
+    /// The partner device's counter arrived after this device's resync found it on the pod: that resync was the
+    /// partner's session, not another controller's (third tester, 27 November: the watch met a new pod 6 s before
+    /// the iPhone's next login, and the iPhone refused every command until a loop asked the watch).
+    /// Off the caller's thread: a session in progress holds the lock for its whole exchange.
+    func forgetResync(upTo sqn: Int) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            self.podStateLock.lock()
+            defer { self.podStateLock.unlock() }
+            if let resync = self.lastSqnResync, resync.pods <= sqn {
+                self.lastSqnResync = nil
+                self.omnipodLogDeviceEvent("[trust] the resync to \(resync.pods) was the partner's session (its counter \(sqn))")
+            }
+        }
+    }
+
+    /// A session that finds another controller's use after this date is refused, so this one never
+    /// commands a pod the other may be dosing with. Stored per communications instance.
+    var refusesForeignSessionsSince: Date?
+    /// The last session counter the pod accepted from this controller, saved as soon as it does (see AcceptedEapSqn).
+    private let acceptedEapSqn = AcceptedEapSqn()
+
+    /// Go looking for the pod by address instead of waiting to hear it (a stalled take).
+    func escalateTakeover(podId: UInt32) {
+        bluetoothManager.escalateLoanReclaim(podId: podId)
+    }
+
+    /// The stalled take is over: end its scan-adopt.
+    func endEscalation() {
+        bluetoothManager.endLoanReclaimEscalation()
+    }
+
+    /// The takeover search adopted the pod as this device's own peripheral: record it as the pod's
+    /// handle. The manager's `localState` carries it to the next adopt of this pod.
+    func omnipodDidAdoptLoanPod(uuidString: String) {
+        log.default("adopted pod bleIdentifier %{public}@", uuidString)
+        // Safe to lock: adoption is strictly pre-connect, and every other mutator runs in a session.
+        podStateLock.lock()
+        let stale = podState?.bleIdentifier
+        podState?.bleIdentifier = uuidString
+        podStateLock.unlock()
+        // A stale handle left in autoConnectIDs would keep the radio scanning for the whole session.
+        if let stale = stale, stale != uuidString {
+            bluetoothManager.disconnectFromDevice(uuidString: stale)
+        }
+    }
+
+    /// Stop bidding for the pod's single BLE connection so another controller holds it
+    /// uncontested. Pod state, pairing and keys untouched. Reverse: rearmConnection().
+    func releaseConnection() {
+        // A release that finds no handle drops no link; log which way it went.
+        if let bleIdentifier = podState?.bleIdentifier {
+            log.default("releaseConnection -> disconnect %{public}@", bleIdentifier)
+            bluetoothManager.releaseConnectionForLoan(uuidString: bleIdentifier)
+        } else {
+            log.default("releaseConnection: no bleIdentifier, no link to drop")
+        }
+        // An escalation's scan must not outlive the release.
+        bluetoothManager.cancelLoanScan()
+    }
+
+    /// See PodState.resolveAfterForeignControl. Safe to lock: called only while released, when no
+    /// session can run.
+    func resolveAfterForeignControl(dropInFlight: Bool) {
+        podStateLock.lock()
+        podState?.resolveAfterForeignControl(dropInFlight: dropInFlight)
+        podStateLock.unlock()
+    }
+
+    /// Resume bidding after a release; the session re-establishes on next contact (EAP SQN resync).
+    func rearmConnection() {
+        if let bleIdentifier = podState?.bleIdentifier {
+            bluetoothManager.connectToDevice(uuidString: bleIdentifier)
+            // Under connect-on-demand, connectToDevice does not dial a known peripheral, so dial here.
+            if BluetoothManager.connectOnDemandEnabled,
+               let pm = bluetoothManager.peripheralManager(forIdentifier: bleIdentifier) {
+                // The other controller has just released the pod, so it is advertising: skip the 4 s scan.
+                bluetoothManager.connectOnDemand(pm.peripheral, skipDiscovery: true)
+            }
+        }
+    }
+
+    /// Dials the pod ahead of a session, so connect and login overlap the host's own work. The post-connect
+    /// session's idle disconnect drops the link if no session follows.
+    func preconnect() {
+        guard BluetoothManager.connectOnDemandEnabled, let bleIdentifier = podState?.bleIdentifier,
+              let pm = bluetoothManager.peripheralManager(forIdentifier: bleIdentifier),
+              pm.peripheral.state == .disconnected
+        else { return }
+        bluetoothManager.connectOnDemand(pm.peripheral)
+    }
+
+    /// The pod's signal on the current link, in dBm, as last read; nil without a link or before the first read.
+    var linkSignal: Int? {
+        guard let bleIdentifier = podState?.bleIdentifier,
+              let manager = bluetoothManager.peripheralManager(forIdentifier: bleIdentifier),
+              manager.peripheral.state == .connected
+        else { return nil }
+        return manager.lastRSSI.value
+    }
+
+    /// Drops the link now instead of after the idle delay; a queued or running session keeps it.
+    func releaseIdleLink() {
+        guard let bleIdentifier = podState?.bleIdentifier else { return }
+        bluetoothManager.peripheralManager(forIdentifier: bleIdentifier)?.disconnectIfIdle()
+    }
+
+    /// A connection queues a status read, which runs after the session that asked for the connection.
+    override func afterQueuedSessions(_ block: @escaping () -> Void) {
+        guard let manager else {
+            block()
+            return
+        }
+        manager.afterQueuedSessions(block)
     }
 
     override func forgetPod() {
@@ -78,6 +209,11 @@ class BlePodComms: PodComms {
             bluetoothManager.connectionDelegate = nil
             bluetoothManager = nil
         }
+    }
+
+    /// False for a pod handed over by another controller (see BluetoothManager.holdsConnectionBetweenCommands).
+    func setHoldsConnectionBetweenCommands(_ holds: Bool) {
+        bluetoothManager?.holdsConnectionBetweenCommands = holds
     }
 
     /// Sets bluetoothManager's podKeepAlive value to drive the pod connection policy.
@@ -305,9 +441,36 @@ class BlePodComms: PodComms {
         case .SessionNegotiationResynchronization(let keys):
             log.bleDebug("@@@ Received EAP SQN resynchronization: %@", keys.synchronizedEapSqn.data.hexadecimalString)
             if podState != nil {
-                let eapSeq = try keys.synchronizedEapSqn.toInt()
-                log.bleDebug("@@@ Updating EAP SQN to: %d", eapSeq)
-                podState!.bleMessageTransportState.eapSeq = eapSeq
+                let podSqn = try keys.synchronizedEapSqn.toInt()
+                log.bleDebug("@@@ Updating EAP SQN to: %d", podSqn)
+                // The delta counts sessions another controller made since our last contact.
+                let delta = podSqn - eapSeq
+                // Jeremy Barnum (loopandlearn/OmnipodKit#177, 57fe873): the pod's counter no higher than the last one
+                // it accepted from this controller is this controller's own, saved late (the app ended before its host
+                // saved the pod state, as watchOS often ends the watch app); another controller's session always
+                // moves it higher. Not another controller then: no refusal, the unconfirmed command stays ours.
+                if let accepted = acceptedEapSqn.value(for: podState!), podSqn <= accepted {
+                    podState!.bleMessageTransportState.eapSeq = podSqn
+                    omnipodLogDeviceEvent(String(format:
+                        "[trust] EAP SQN RESYNC — pod=%d ours=%d (Δ%+d): this controller's own counter, saved late (last accepted %d) [sqn-resync-own]",
+                        podSqn, eapSeq, delta, accepted))
+                    return nil
+                }
+                // kept for every resync: the foreign-session refusal and the hosts' checks read it
+                lastSqnResync = (at: Date(), ours: eapSeq, pods: podSqn)
+                podState!.bleMessageTransportState.eapSeq = podSqn
+                // Any resync counts: after a single foreign session the pod's counter equals the one just sent.
+                let pending = podState!.unacknowledgedCommand
+                if podState!.resolveAfterSessionResync() {
+                    let dropped = pending.map { " · unconfirmed \($0) dropped, nothing booked" } ?? ""
+                    omnipodLogDeviceEvent(String(format:
+                        "[trust] EAP SQN RESYNC — pod=%d ours=%d (Δ%+d): another controller may have run this shared pod [sqn-resync]",
+                        podSqn, eapSeq, delta) + dropped)
+                } else {
+                    omnipodLogDeviceEvent(String(format:
+                        "[trust] EAP SQN RESYNC — pod=%d ours=%d (Δ%+d): pod never shared, this controller's own counter was behind [sqn-resync]",
+                        podSqn, eapSeq, delta))
+                }
             }
             return nil
         case .SessionKeys(let keys):
@@ -330,6 +493,7 @@ class BlePodComms: PodComms {
             if podState != nil {
                 log.bleDebug("@@@ Setting podState transport state to %{public}@", transportState.inlineDescription)
                 podState!.bleMessageTransportState = transportState
+                acceptedEapSqn.record(eapSeq, for: podState!)
             } else {
                 log.bleDebug("@@@ Used keys %{public}@ to create transport state %{public}@", String(describing: keys), transportState.inlineDescription)
             }
@@ -679,8 +843,26 @@ class BlePodComms: PodComms {
         // yet. Adopt the pod's PeripheralManager from the device list (it exists while disconnected)
         // so configureAndRun can bootstrap the first on-demand connect. Without this, every command
         // failed with podNotConnected and the connect could never start.
+        // A re-adopt replaces the device entry and didConnect goes to the new PeripheralManager, so a
+        // session on the old one would wait out its full connect timeout. Use the registered one.
+        if let held = manager, let bleId = podState?.bleIdentifier,
+           let registered = bluetoothManager.peripheralManager(forIdentifier: bleId),
+           registered !== held {
+            log.default("[connectOnDemand] held PeripheralManager superseded by a re-adopt — switching to the registered one")
+            omnipodLogDeviceEvent("[connectOnDemand] ** STALE PeripheralManager ** (superseded by re-adopt) — switching before the session runs")
+            manager = registered
+        }
+        // A handle let go of for a loan never sends again; look the pod up afresh.
+        if manager?.isRetiredForLoan == true {
+            manager = nil
+        }
         if manager == nil, BluetoothManager.connectOnDemandEnabled, let bleId = podState?.bleIdentifier {
             self.manager = bluetoothManager.peripheralManager(forIdentifier: bleId)
+            if self.manager == nil {
+                // A first read can beat the poweredOn recovery of the device entry; retrieve it now.
+                bluetoothManager.connectToDevice(uuidString: bleId)
+                self.manager = bluetoothManager.peripheralManager(forIdentifier: bleId)
+            }
             if self.manager != nil {
                 log.default("[connectOnDemand] adopted PeripheralManager for %{public}@ while disconnected", bleId)
             }
@@ -688,6 +870,8 @@ class BlePodComms: PodComms {
 
         guard let manager = manager else {
             log.default("[connectOnDemand] no PeripheralManager for pod yet (not discovered) — podNotConnected")
+            // in the device log too: a watch's takeover logged no connect at all for 2 minutes (15 November, 20:09)
+            omnipodLogDeviceEvent("[connectOnDemand] no PeripheralManager for the pod yet — not connected")
             block(.failure(PodCommsError.podNotConnected))
             return
         }
@@ -715,6 +899,13 @@ class BlePodComms: PodComms {
             guard !(self.hasLTK && self.needsSessionEstablishment) else {
                 self.log.error("Session '%{public}@' refused: no session established on this connection", name)
                 block(.failure(PodCommsError.podNotConnected))
+                return
+            }
+
+            // checked once the handshake ran, which is where another controller's sessions show
+            if let since = self.refusesForeignSessionsSince, let resync = self.lastSqnResync, resync.at > since {
+                self.omnipodLogDeviceEvent("[trust] session '\(name)' refused: another controller used the pod since \(since)")
+                block(.failure(PodCommsError.diagnosticMessage(str: "Another controller has used this pod")))
                 return
             }
 

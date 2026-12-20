@@ -46,8 +46,11 @@ struct BleMessageTransportState: MessageTransportState {
             else {
                 return nil
         }
-        self.ck = Data(hex: ckString)
-        self.noncePrefix = Data(hex: noncePrefixString)
+        // A missing key is saved as "" (see rawValue): read it back as missing, not as an empty key. A hand-off
+        // exports the pod without session keys, and an empty nonce prefix stopped the watch app at the next
+        // session ("Nonce prefix should be 8 bytes long", 1 November 2026, 20:49).
+        self.ck = ckString.isEmpty ? nil : Data(hex: ckString)
+        self.noncePrefix = noncePrefixString.isEmpty ? nil : Data(hex: noncePrefixString)
         self.eapSeq = rawValue["eapSeq"] as? Int ?? 1
         self.msgSeq = msgSeq
         self.nonceSeq = nonceSeq
@@ -183,7 +186,8 @@ class BlePodMessageTransport: MessageTransport {
         self.podId = podId
         self.state = state
         
-        guard let noncePrefix = self.noncePrefix, let ck = self.ck else { return }
+        // without both keys there is no session yet: sending fails with podNotConnected instead of stopping the app
+        guard let noncePrefix = self.noncePrefix, noncePrefix.count == 8, let ck = self.ck, !ck.isEmpty else { return }
         self.nonce = Nonce(prefix: noncePrefix)
         self.enDecrypt = EnDecrypt(nonce: self.nonce!, ck: ck)
         self.signingKey = signingKey
@@ -206,7 +210,12 @@ class BlePodMessageTransport: MessageTransport {
     /// The ECDSA signature covers the complete encrypted message: AAD(16) + ciphertext + tag(8).
     func sendMessage(_ message: Message) throws -> Message {
 
-        guard manager.peripheral.state == .connected else {
+        // A pod released to another controller is sent nothing, however the link came up: a session
+        // queued before the release, or a connection that landed as it happened. Nor is anything sent
+        // through a handle let go of for a loan, after a take as well: the link is the take's. Before any
+        // IO, so the command is a certain failure.
+        guard manager.peripheral.state == .connected, manager.bluetoothManager?.isReleasedForLoan != true,
+              !manager.isRetiredForLoan else {
             throw PodCommsError.podNotConnected
         }
 
@@ -379,17 +388,14 @@ class BlePodMessageTransport: MessageTransport {
             }
         }
         log.bleDebug("Received decrypted response: %{public}@ in packet: %{public}@", data.hexadecimalString, decrypted.payload.hexadecimalString)
+        log.default("Recv(Hex): %{public}@", data.hexadecimalString)
+        messageLogger?.didReceive(data)
 
         // Dash pods generates a CRC16 for Omnipod Messages, but the actual algorithm is not understood and doesn't match the CRC16
         // that the pod enforces for incoming Omnipod command message. The Dash PDM explicitly ignores the CRC16 for incoming messages,
         // so we ignore them as well and rely on higher level BLE & Dash message data checking to provide data corruption protection.
         // However the Omnipod 5 pods do generate the same expected CRC16 in their responses as Eros pods do so do check their CRC16.
-        let response = try Message(encodedData: data, checkCRC: manager.podType.isO5)
-
-        log.default("Recv(Hex): %{public}@", data.hexadecimalString)
-        messageLogger?.didReceive(data)
-
-        return response
+        return try Message(encodedData: data, checkCRC: manager.podType.isO5)
     }
 
     private func getAck(response: MessagePacket) throws -> MessagePacket {

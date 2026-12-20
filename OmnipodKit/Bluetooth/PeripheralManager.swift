@@ -9,6 +9,7 @@
 
 import CoreBluetooth
 import Foundation
+import LoopKit
 import os.log
 
 class PeripheralManager: NSObject {
@@ -43,6 +44,10 @@ class PeripheralManager: NSObject {
     /// When an on-demand connect last timed out. Sessions queued before then don't wait on another.
     var lastConnectFailure: Date? = nil
 
+    /// The pod's signal strength on this connection, read right after it came up; nil until the read answers.
+    /// Reported with the next disconnect, as a link dropped within a second shows whether the signal was weak.
+    let lastRSSI = Locked<Int?>(nil)
+
     var needsReconnection: Bool {
         guard let start = idleStart else { return false }
 
@@ -69,6 +74,10 @@ class PeripheralManager: NSObject {
 
     /// Any error surfaced during the active operation
     private var commandError: Error?
+
+    // PODLOAN: set once the pod driver lets go of this handle for a loan (`retireForLoan`).
+    private var retiredForLoan = false
+    private let retiredForLoanLock = NSLock()
 
     private(set) weak var central: CBCentralManager?
 
@@ -148,6 +157,13 @@ extension PeripheralManager {
 
     func configureAndRun(_ block: @escaping (_ manager: PeripheralManager) -> Void, enqueuedAt: Date? = nil) -> (() -> Void) {
         return {
+            // PODLOAN: a handle let go of for a loan neither connects nor sets up; the session's
+            // transport then sends nothing.
+            if self.isRetiredForLoan {
+                self.logDeviceEvent("[connect] this pod handle was let go of for a loan: not connecting")
+                block(self)
+                return
+            }
             var attempt = 1
             while true {
                 var linkWasUp = self.peripheral.state == .connected
@@ -159,7 +175,13 @@ extension PeripheralManager {
                     // for this session (no forceful reconnect — that heuristic is what caused the ~28s
                     // disconnect-then-wait stalls). If already connected (burst of sessions), no-op.
                     if self.peripheral.state != .connected {
-                        if let enqueuedAt, let failedAt = self.lastConnectFailure, failedAt > enqueuedAt {
+                        if self.bluetoothManager?.isReleasedForLoan == true {
+                            // Released to another controller: no command dials the pod, so waiting out the connect
+                            // timeout only keeps this manager busy. On a watch (15 November, 19:56 to 20:09) a
+                            // released manager's queued sessions waited 20 s each for 13 minutes, and a start made
+                            // meanwhile with a new manager never dialed the pod.
+                            self.logDeviceEvent("[connectOnDemand] pod released to another controller — session fails at once")
+                        } else if let enqueuedAt, let failedAt = self.lastConnectFailure, failedAt > enqueuedAt {
                             // A connect already timed out while this session was waiting its turn
                             self.log.default("[connectOnDemand] queued behind a failed connect — not waiting on another")
                             self.bluetoothManager?.connectionDelegate?.omnipodLogDeviceEvent("[connectOnDemand] queued behind a failed connect — failing fast")
@@ -377,6 +399,15 @@ extension PeripheralManager {
 
 // MARK: - Synchronous Commands
 extension PeripheralManager {
+    /// The state `runCommand`'s entry guard tests, for the device log: `notReady` alone cannot say
+    /// whether the central was nil or not powered on.
+    var readinessDescription: String {
+        "central=" + (central.map { String(describing: $0.state) } ?? "nil")
+            + " peripheral=\(String(describing: peripheral.state))"
+            + " queueDepth=\(sessionQueue.operationCount)"
+            + " conds=\(commandConditions.count)"
+    }
+
     /// - Throws: PeripheralManagerError
     func runCommand(timeout: TimeInterval, allowDisconnected: Bool = false, command: () -> Void) throws {
         // Prelude
@@ -478,6 +509,7 @@ extension PeripheralManager {
     func reconnect(timeout: TimeInterval) throws {
         try runCommand(timeout: timeout) {
             addCondition(.connect)
+            bluetoothManager?.connectionDelegate?.omnipodLogDeviceEvent("[link] cancel by reconnect (forceful reconnect)")
             central?.cancelPeripheralConnection(peripheral)
         }
     }
@@ -505,8 +537,13 @@ extension PeripheralManager {
             }
         } catch {
             // Unstick a connect that never completed, so didDisconnect/didFailToConnect fires
-            // instead of leaving it in .connecting.
-            bluetoothManager?.disconnectOnDemand(peripheral, reason: "connect timed out")
+            // instead of leaving it in .connecting. During an armed takeover disconnectOnDemand refuses this
+            // cancel; the error is logged.
+            // PODLOAN: not on a handle let go of for a loan: the link may be a later take's.
+            if !isRetiredForLoan {
+                bluetoothManager?.disconnectOnDemand(peripheral, reason: "connect timed out",
+                                                     detail: "\(error) · \(readinessDescription)", afterCommandError: true)
+            }
             throw error
         }
         log.default("[connectOnDemand] connected in %{public}@s", String(format: "%.3f", Date().timeIntervalSince(start)))
@@ -689,6 +726,7 @@ extension PeripheralManager: CBPeripheralDelegate {
             return
         }
         self.log.default("didReadRSSI: %{public}@", String(describing: RSSI))
+        lastRSSI.value = RSSI.intValue
     }
 
     func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
@@ -726,6 +764,7 @@ extension PeripheralManager {
         self.log.debug("PeripheralManager - didConnect: %@", peripheral)
         switch peripheral.state {
         case .connected:
+            lastRSSI.value = nil
             setTraceConnected(true)
             clearCommsQueues()
 
@@ -758,6 +797,40 @@ extension PeripheralManager {
 
         default:
             break
+        }
+    }
+}
+
+// MARK: - PODLOAN: a handle let go of for a loan
+
+extension PeripheralManager {
+    /// Whether the pod driver let go of this handle for a loan.
+    var isRetiredForLoan: Bool {
+        retiredForLoanLock.lock()
+        defer { retiredForLoanLock.unlock() }
+        return retiredForLoan
+    }
+
+    /// The pod driver let go of the pod for a loan and drops this handle; a later take makes a new one.
+    /// Both share one CBPeripheral, so anything this one still did would land on the new link: a session
+    /// waiting here for its connection timed out after a take and cancelled the take's link. From here it
+    /// does nothing more: a command waiting for its connection fails at once, and it never connects, sets
+    /// up, sends, or drops a link again.
+    func retireForLoan() {
+        retiredForLoanLock.lock()
+        retiredForLoan = true
+        retiredForLoanLock.unlock()
+
+        commandLock.lock()
+        let waitingToConnect = commandConditions.contains { if case .connect = $0 { return true } else { return false } }
+        if waitingToConnect {
+            commandError = PeripheralManagerError.notReady
+            commandConditions = []
+            commandLock.broadcast()
+        }
+        commandLock.unlock()
+        if waitingToConnect {
+            logDeviceEvent("[release] a session waiting to connect on the released pod handle ends now")
         }
     }
 }
@@ -818,6 +891,14 @@ extension PeripheralManager {
         })
     }
 
+    /// Runs the block after the sessions already queued, through the same two queues, without
+    /// connecting to the pod or configuring it.
+    func afterQueuedSessions(_ block: @escaping () -> Void) {
+        sessionQueue.addOperation { [queue] in
+            queue.async(execute: block)
+        }
+    }
+
     /// Connect-on-demand: after a session goes idle, if no further session is queued, disconnect
     /// the pod so it's left "normally disconnected" (and advertising/observable) between commands.
     /// The delay is kept SHORT (see `BluetoothManager.idleDisconnectSeconds`) so a background heartbeat-wake
@@ -840,10 +921,24 @@ extension PeripheralManager {
                 return
             }
             // Only disconnect if we're still idle (no newer session) and nothing is queued/running.
+            // PODLOAN: never on a handle let go of for a loan: the link may be a later take's.
             guard self.idleStart == idleAt, self.sessionQueue.operationCount == 0,
-                  self.peripheral.state == .connected else { return }
+                  self.peripheral.state == .connected, !self.isRetiredForLoan else { return }
             self.log.default("[connectOnDemand] idle ~%{public}ds, no queued session -> disconnecting", Int(idleDelay))
             self.bluetoothManager?.disconnectOnDemand(self.peripheral, reason: "idle")
+        }
+    }
+
+    /// The idle disconnect without its delay, for a host that knows no session follows. Only after a session
+    /// ended on this link (`idleStart` set), so a link still logging in is kept.
+    func disconnectIfIdle() {
+        queue.async { [weak self] in
+            guard let self, BluetoothManager.connectOnDemandEnabled,
+                  self.bluetoothManager?.shouldHoldConnection != true,
+                  self.idleStart != nil, self.sessionQueue.operationCount == 0,
+                  self.peripheral.state == .connected, !self.isRetiredForLoan else { return }
+            self.log.default("[connectOnDemand] released by the host, no queued session -> disconnecting")
+            self.bluetoothManager?.disconnectOnDemand(self.peripheral, reason: "released")
         }
     }
 }

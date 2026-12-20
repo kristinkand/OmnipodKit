@@ -369,6 +369,20 @@ public struct UnfinalizedDose: RawRepresentable, Equatable, CustomStringConverti
             }
             finish(at: finishedAt)
         }
+
+        // Saved by earlier versions, which ended a dose before its start after the clock was set back
+        if let savedDuration = duration, savedDuration < 0 {
+            let finishedAt = startTime.addingTimeInterval(savedDuration)
+            switch doseType {
+            case .bolus:
+                duration = units / Pod.bolusDeliveryRate
+            case .tempBasal:
+                duration = .minutes(30)
+            default:
+                duration = 0
+            }
+            finish(at: finishedAt)
+        }
     }
 
     public var rawValue: RawValue {

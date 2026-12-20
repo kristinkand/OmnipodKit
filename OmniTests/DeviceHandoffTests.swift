@@ -98,6 +98,7 @@ final class DeviceHandoffTests: XCTestCase {
         XCTAssertEqual(transport?["messageNumber"] as? Int, 3)
         XCTAssertNotNil(pod?["unfinalizedBolus"], "in-flight doses travel with the export")
         XCTAssertEqual(configuration.asOf, measuredAt, "the total is as of its reading")
+        XCTAssertEqual(configuration.state["deliveredUnits"] as? Double, 12.35)
     }
 
     // MARK: - Adopt

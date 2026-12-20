@@ -72,11 +72,13 @@ extension OmniPumpManagerState {
         shared.rileyLinkConnectionManagerState = nil
         shared.updatePodStateFromPodComms(podState?.sharedFacts)
         let measured = shared.podState?.lastInsulinMeasurements
-        // LoopKit's SharedPluginConfiguration has no delivered total: the export's pod state carries it
-        // (`lastInsulinMeasurements`), and PumpDeliveryOdometer reports it to the host
+        // LoopKit's SharedPluginConfiguration has no delivered total: it goes in the state, under its own key,
+        // for Trio's watch (the pod's total at the copy's time, to tell what the pod delivered since)
+        var raw = shared.rawValue
+        raw["deliveredUnits"] = measured?.delivered
         return SharedPluginConfiguration(managerIdentifier: managerIdentifier,
                                          asOf: measured?.validTime ?? Date(),
-                                         state: shared.rawValue)
+                                         state: raw)
     }
 
     /// Another controller's shared state as this one's: in-flight doses keep the exporter's
